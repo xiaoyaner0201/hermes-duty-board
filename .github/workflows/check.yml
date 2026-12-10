@@ -1,0 +1,82 @@
+name: check
+# Required check for pull requests: the main branch ruleset requires the `check` job (GitHub Actions).
+# Python lint/tests on Linux, macOS and Windows, frontend bundle and translations; `check` aggregates.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  python:
+    name: Python ${{ matrix.python }} / ${{ matrix.os }}
+    # Fixed images instead of *-latest so a runner image bump cannot silently change the test platform.
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install dev dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Lint
+        run: python -m ruff check .
+      - name: Test
+        run: python -m pytest -q
+
+  frontend:
+    name: Frontend bundle and translations
+    # ubuntu-24.04, not ubuntu-latest: the moving label jumped to 26.04 (uutils coreutils, missing
+    # setup-python builds). Bump deliberately.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # Intl.DurationFormat ships in Node 23+; the bundle falls back without it,
+          # but the render check should exercise the path modern browsers take.
+          node-version: "24"
+      - name: Syntax check
+        run: node --check dashboard/dist/index.js
+      - name: Bundle carries the current catalogs
+        run: node tools/build_i18n.mjs --check
+      - name: Catalogs complete (keys, placeholders, plural forms)
+        run: node tests/js/i18n_check.mjs
+      - name: i18n runtime (locale resolution, plurals, numbers, durations)
+        run: node tests/js/runtime_check.mjs
+      - name: Install React for the render check
+        working-directory: tests/js
+        run: npm install --no-audit --no-fund --no-package-lock
+      - name: Render every locale with React
+        run: node tests/js/render_check.mjs
+
+  check:
+    name: check
+    # Aggregator: the ruleset requires only this job. `always()` plus the result test makes a failed,
+    # cancelled or skipped dependency fail the gate instead of passing silently.
+    if: always()
+    needs: [python, frontend]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every required job succeeded
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          echo "$RESULTS"
+          python3 -c 'import json, os, sys; r = json.loads(os.environ["RESULTS"]); sys.exit(0 if r and all(x == "success" for x in r) else 1)'
